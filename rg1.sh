@@ -14,7 +14,7 @@ set -uo pipefail
 # ================== KONFIGURASI ==================
 WALLET="${WALLET:-krxX82WVJ2}"            # username Kryptex atau alamat wallet XEL
 WORKER_NAME="${WORKER_NAME:-rig1}"
-POOL="${POOL:xel-us.kryptex.network:7019,xel.kryptex.network:7019}"
+POOL="${POOL:-xel-us.kryptex.network:7019,xel.kryptex.network:7019,xel-eu.kryptex.network:7019}"
 SRB_VERSION="${SRB_VERSION:-3.9.9}"
 THREADS="${THREADS:-}"                    # kosong = semua CPU
 # =================================================
@@ -52,7 +52,7 @@ kill_pid() {
     [[ "$SELF_TREE" == *" $pid "* ]] && return 0
     kill -0 "$pid" 2>/dev/null || return 0
     comm="$(cat "/proc/$pid/comm" 2>/dev/null || true)"
-    # jangan pernah kill downloader (curl/wget) â€” bisa jadi sedang menyuplai script ini
+    # jangan pernah kill downloader (curl/wget) - bisa jadi sedang menyuplai script ini
     case "$comm" in curl|wget) return 0 ;; esac
     cmd="$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | cut -c1-120)"
     kill -TERM "$pid" 2>/dev/null || true
@@ -166,7 +166,7 @@ WORKER_NAME="${WORKER_NAME:-rig1}"
 WORKER_NAME="$(printf '%s' "$WORKER_NAME" | tr -cs 'A-Za-z0-9_-' '_')"
 WORKER_NAME="${WORKER_NAME#_}"; WORKER_NAME="${WORKER_NAME%_}"
 [ -n "$WORKER_NAME" ] || WORKER_NAME="rig1"
-POOL="${POOL:-xel-sg.kryptex.network:7019,xel-hk.kryptex.network:7019,xel.kryptex.network:7019}"
+POOL="${POOL:-xel-us.kryptex.network:7019,xel.kryptex.network:7019,xel-eu.kryptex.network:7019}"
 PASSWORD="${PASSWORD:-x}"
 ALGO="${ALGO:-xelishashv3}"
 SRB_VERSION="${SRB_VERSION:-3.9.9}"
@@ -309,9 +309,9 @@ local k r
 echo
 echo "================ RINGKASAN ================"
 echo "Proses dihentikan: ${#KILLED[@]}"
-for k in ${KILLED[@]+"${KILLED[@]}"}; do echo "  - $k"; done
+if [ "${#KILLED[@]}" -gt 0 ]; then for k in "${KILLED[@]}"; do echo "  - $k"; done; fi
 echo "Dihapus/dibersihkan: ${#REMOVED[@]}"
-for r in ${REMOVED[@]+"${REMOVED[@]}"}; do echo "  - $r"; done
+if [ "${#REMOVED[@]}" -gt 0 ]; then for r in "${REMOVED[@]}"; do echo "  - $r"; done; fi
 echo "-------------------------------------------"
 echo "Login   : ${WALLET}/${WORKER_NAME}"
 echo "Pool    : ${POOL}"
