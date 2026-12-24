@@ -14,7 +14,7 @@ set -uo pipefail
 # ================== KONFIGURASI ==================
 WALLET="${WALLET:-krxX82WVJ2}"            # username Kryptex atau alamat wallet XEL
 WORKER_NAME="${WORKER_NAME:-rig2}"
-POOL="${POOL:-xel-us.kryptex.network:7019,xel.kryptex.network:7019,xel-eu.kryptex.network:7019}"
+POOL="${POOL:-xel-us.kryptex.network:7019}"
 SRB_VERSION="${SRB_VERSION:-3.9.9}"
 THREADS="${THREADS:-}"                    # kosong = semua CPU
 # =================================================
@@ -24,13 +24,20 @@ MINER_SCRIPT="$APP_DIR/miner.sh"
 SERVICE_NAME="xel-miner"
 SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
 BACKUP_DIR="$APP_DIR/backup"
+CONFIG_FILE="$APP_DIR/config.env"
+RUN_SCRIPT="$APP_DIR/run.sh"
+LOG_FILE="$APP_DIR/miner.log"
 PATTERN='SRBMiner|herominers|non\.sh|xels_'
 
 if [ "$(id -u)" -ne 0 ]; then
     echo "Error: harus dijalankan sebagai root." >&2
     return 1
 fi
-command -v systemctl >/dev/null 2>&1 || { echo "Error: systemd tidak ditemukan." >&2; return 1; }
+# systemd dianggap aktif hanya jika benar-benar jadi init (banyak container/cloud punya systemctl tapi tidak jalan)
+HAS_SYSTEMD=0
+if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    HAS_SYSTEMD=1
+fi
 for c in wget tar gzip sha256sum md5sum pgrep; do
     command -v "$c" >/dev/null 2>&1 || { echo "Error: command '$c' tidak ditemukan (install dulu)." >&2; return 1; }
 done
@@ -64,24 +71,30 @@ kill_pid() {
 mkdir -p "$APP_DIR" "$BACKUP_DIR"
 
 # --- 1. Stop service lama ---
-log "Mencari service systemd lama..."
+log "Mencari service lama..."
 local unit name
 for unit in /etc/systemd/system/*.service /lib/systemd/system/*.service /usr/lib/systemd/system/*.service; do
     [ -f "$unit" ] || continue
     grep -qE "$PATTERN" "$unit" 2>/dev/null || continue
     name="$(basename "$unit")"
-    systemctl stop "$name" 2>/dev/null || true
+    [ "$HAS_SYSTEMD" -eq 1 ] && systemctl stop "$name" 2>/dev/null
     [ "$name" = "${SERVICE_NAME}.service" ] && continue
-    systemctl disable "$name" >/dev/null 2>&1 || true
+    [ "$HAS_SYSTEMD" -eq 1 ] && systemctl disable "$name" >/dev/null 2>&1
     rm -f "$unit"
     REMOVED+=("service: $unit")
 done
-systemctl stop "$SERVICE_NAME" 2>/dev/null || true
-systemctl daemon-reload
+if [ "$HAS_SYSTEMD" -eq 1 ]; then
+    systemctl stop "$SERVICE_NAME" 2>/dev/null
+    systemctl daemon-reload
+fi
 
 # --- 2. Kill script wrapper lama (supaya tidak me-restart miner) ---
 log "Menghentikan script miner lama..."
 local pidfile pid ppid pcomm pcmd pin
+# loop mode non-systemd dari instalasi sebelumnya
+for pid in $(pgrep -f "$RUN_SCRIPT" 2>/dev/null || true); do
+    kill_pid "$pid" "run.sh lama"
+done
 for pidfile in /root/srbminer/script.pid /home/*/srbminer/script.pid; do
     [ -f "$pidfile" ] || continue
     pid="$(cat "$pidfile" 2>/dev/null || true)"
@@ -158,15 +171,26 @@ done
 log "Menulis $MINER_SCRIPT ..."
 cat > "$MINER_SCRIPT" <<'MINER_EOF'
 #!/bin/bash
-# Dijalankan oleh systemd (xel-miner.service). Konfigurasi lewat Environment= di unit.
+# Dijalankan oleh systemd (xel-miner.service) atau run.sh. Konfigurasi di /opt/xel-miner/config.env
 set -euo pipefail
+
+if [ -f /opt/xel-miner/config.env ]; then
+    set -a; . /opt/xel-miner/config.env; set +a
+fi
+export HOME="${HOME:-/root}"
+
+# batasi log maks ~50 MB
+LOGF=/opt/xel-miner/miner.log
+if [ -f "$LOGF" ] && [ "$(stat -c %s "$LOGF" 2>/dev/null || echo 0)" -gt 52428800 ]; then
+    : > "$LOGF"
+fi
 
 WALLET="${WALLET:?WALLET belum diisi}"
 WORKER_NAME="${WORKER_NAME:-rig1}"
 WORKER_NAME="$(printf '%s' "$WORKER_NAME" | tr -cs 'A-Za-z0-9_-' '_')"
 WORKER_NAME="${WORKER_NAME#_}"; WORKER_NAME="${WORKER_NAME%_}"
 [ -n "$WORKER_NAME" ] || WORKER_NAME="rig1"
-POOL="${POOL:-xel-us.kryptex.network:7019,xel.kryptex.network:7019,xel-eu.kryptex.network:7019}"
+POOL="${POOL:-xel-us.kryptex.network:7019}"
 PASSWORD="${PASSWORD:-x}"
 ALGO="${ALGO:-xelishashv3}"
 SRB_VERSION="${SRB_VERSION:-3.9.9}"
@@ -252,6 +276,126 @@ fi
 # Sisakan hanya versi aktif
 for old in "$DIR"/SRBMiner-Multi-*; do
     [ -d "$old" ] && [ "$old" != "$INSTALL_DIR" ] && { echo ">> Hapus versi lama: $old"; rm -rf "$old"; }
+done
+
+echo ">> Mining v${SRB_VERSION}: login=${WALLET_ENTRIES[0]} pools=$POOL_LIST threads=$THREADS/$CORES tls=$USE_TLS"
+# exec: systemd yang mengurus restart (Restart=always)
+exec nice -n 19 "$MINER" \
+    --disable-gpu \
+    --algorithm "$ALGO" \
+    --cpu-threads "$THREADS" \
+    --pool "$POOL_LIST" \
+    --wallet "$WALLET_LIST" \
+    --password "$(repeat_join "$PASSWORD" "$POOL_COUNT" '!')" \
+    --tls "$(repeat_join "$USE_TLS" "$POOL_COUNT" ',')" \
+    --keepalive "$(repeat_join "$KEEPALIVE" "$POOL_COUNT" ',')" \
+    --retry-time "$RETRY_TIME" \
+    --give-up-limit "$GIVE_UP_LIMIT" \
+    --main-pool-reconnect "$MAIN_POOL_RECONNECT" \
+    --job-timeout "$(repeat_join "$JOB_TIMEOUT" "$POOL_COUNT" ',')" \
+    --max-no-submit-responses "$MAX_NO_SUBMIT_RESP"
+MINER_EOF
+chmod 755 "$MINER_SCRIPT"
+
+# --- 7. Config + jalankan (systemd jika aktif, kalau tidak pakai loop background) ---
+cat > "$CONFIG_FILE" <<CONFIG_EOF
+HOME=/root
+WALLET=${WALLET}
+WORKER_NAME=${WORKER_NAME}
+POOL=${POOL}
+SRB_VERSION=${SRB_VERSION}
+THREADS=${THREADS}
+CONFIG_EOF
+
+cat > "$RUN_SCRIPT" <<'RUN_EOF'
+#!/bin/bash
+# Mode tanpa systemd: jalankan miner terus-menerus, restart otomatis kalau mati.
+ulimit -l unlimited 2>/dev/null
+echo $$ > /opt/xel-miner/run.pid
+while true; do
+    echo ">> $(date '+%F %T') start miner" >> /opt/xel-miner/miner.log
+    /bin/bash /opt/xel-miner/miner.sh >> /opt/xel-miner/miner.log 2>&1
+    echo ">> $(date '+%F %T') miner keluar (exit=$?), restart 10 detik lagi" >> /opt/xel-miner/miner.log
+    sleep 10
+done
+RUN_EOF
+chmod 755 "$RUN_SCRIPT"
+: > "$LOG_FILE"
+
+local MODE
+if [ "$HAS_SYSTEMD" -eq 1 ]; then
+    MODE="systemd"
+    log "systemd aktif -> memasang service ${SERVICE_NAME}..."
+    cat > "$SERVICE_FILE" <<SERVICE_EOF
+[Unit]
+Description=XELIS CPU miner (Kryptex)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+EnvironmentFile=${CONFIG_FILE}
+ExecStart=/bin/bash ${MINER_SCRIPT}
+StandardOutput=append:${LOG_FILE}
+StandardError=append:${LOG_FILE}
+Restart=always
+RestartSec=10
+LimitMEMLOCK=infinity
+KillMode=control-group
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target
+SERVICE_EOF
+    systemctl daemon-reload
+    systemctl enable "$SERVICE_NAME" >/dev/null 2>&1
+    systemctl restart "$SERVICE_NAME"
+else
+    MODE="background (tanpa systemd)"
+    log "systemd tidak aktif -> jalan di background via $RUN_SCRIPT"
+    rm -f "$SERVICE_FILE"
+    nohup setsid /bin/bash "$RUN_SCRIPT" >/dev/null 2>&1 < /dev/null &
+    # autostart saat reboot (jika cron tersedia)
+    if command -v crontab >/dev/null 2>&1; then
+        { crontab -l 2>/dev/null | grep -v "$RUN_SCRIPT"; echo "@reboot nohup setsid /bin/bash $RUN_SCRIPT >/dev/null 2>&1 &"; } | crontab - 2>/dev/null \
+            && log "Autostart @reboot ditambahkan ke crontab." \
+            || log "Peringatan: gagal menambah crontab; setelah reboot jalankan ulang: nohup setsid bash $RUN_SCRIPT &"
+    else
+        log "Peringatan: cron tidak ada; setelah reboot jalankan ulang: nohup setsid bash $RUN_SCRIPT >/dev/null 2>&1 &"
+    fi
+fi
+
+# --- 8. Ringkasan ---
+local k r
+echo
+echo "================ RINGKASAN ================"
+echo "Proses dihentikan: ${#KILLED[@]}"
+if [ "${#KILLED[@]}" -gt 0 ]; then for k in "${KILLED[@]}"; do echo "  - $k"; done; fi
+echo "Dihapus/dibersihkan: ${#REMOVED[@]}"
+if [ "${#REMOVED[@]}" -gt 0 ]; then for r in "${REMOVED[@]}"; do echo "  - $r"; done; fi
+echo "-------------------------------------------"
+echo "Login   : ${WALLET}/${WORKER_NAME}"
+echo "Pool    : ${POOL}"
+echo "SRBMiner: v${SRB_VERSION} (diunduh otomatis saat start)"
+echo "Mode    : ${MODE}"
+echo "Log     : tail -f ${LOG_FILE}"
+if [ "$HAS_SYSTEMD" -eq 1 ]; then
+    echo "Status  : $(systemctl is-active "$SERVICE_NAME")"
+    echo "Stop    : systemctl stop ${SERVICE_NAME}"
+else
+    echo "Stop    : pkill -f ${RUN_SCRIPT}; pkill -x SRBMiner-MULTI"
+fi
+
+# Tampilkan log miner langsung (Ctrl+C hanya menutup tampilan, miner tetap jalan)
+echo "==========================================="
+echo ">> Log miner (Ctrl+C untuk keluar, miner TETAP jalan):"
+echo
+tail -n +1 -F "$LOG_FILE"
+echo "==========================================="
+}
+
+main "$@" ] && [ "$old" != "$INSTALL_DIR" ] && { echo ">> Hapus versi lama: $old"; rm -rf "$old"; }
 done
 
 echo ">> Mining v${SRB_VERSION}: login=${WALLET_ENTRIES[0]} pools=$POOL_LIST threads=$THREADS/$CORES tls=$USE_TLS"
