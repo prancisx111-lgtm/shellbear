@@ -490,4 +490,434 @@ render() {
     temp="$(cat /sys/class/thermal/thermal_zone*/temp 2>/dev/null | sort -n | tail -n1)"
     [ -n "$temp" ] && temp="$((temp / 1000))C" || temp="n/a"
 
-    local pid etimes mode status hr1 hr15 acc rej diff lat pconn 
+    local pid etimes mode status hr1 hr15 acc rej diff lat pconn mtime rej_pct sph
+    pid="$(miner_pid)"
+    is_systemd && mode="systemd" || mode="background"
+    api_fetch
+    hr1="$(jget 1min)"; hr15="$(jget 15min)"; acc="$(jget accepted)"; rej="$(jget rejected)"
+    diff="$(jget difficulty)"; lat="$(jget latency)"; mtime="$(jget mining_time)"
+    pconn="$(printf '%s\n' "$API_JSON" | grep -m1 '"pool": "' | sed 's/^[^:]*: *//; s/[",]//g')"
+    if [ -z "$pid" ]; then
+        if pgrep -f "$RUN_SCRIPT" >/dev/null 2>&1 || { is_systemd && systemctl is-active --quiet "$SERVICE_NAME"; }; then
+            status="${CY}${G_DOT} STARTING${C0} ${CD}(unduh / restart)${C0}"
+        else
+            if [ -f "$STOP_FLAG" ]; then
+                status="${CR}${G_DOT} STOPPED${C0} ${CD}(manual - tekan 4 untuk start)${C0}"
+            else
+                status="${CR}${G_DOT} STOPPED${C0} ${CD}(watchdog akan menyalakan ulang)${C0}"
+            fi
+        fi
+    elif [ -z "$API_JSON" ]; then
+        status="${CY}${G_DOT} INITIALIZING${C0}"
+    elif awk -v h="${hr1:-0}" 'BEGIN{exit !(h>0)}'; then
+        status="${CG}${G_DOT} MINING${C0}"
+    else
+        status="${CY}${G_DOT} CONNECTING${C0} ${CD}(menyiapkan dataset / menunggu job)${C0}"
+    fi
+    [ -n "$pid" ] && etimes="$(ps -o etimes= -p "$pid" 2>/dev/null | tr -d ' ')"
+
+    printf '%s[H%s[2J' "$ESC" "$ESC"
+    top
+    local title="${CB}${CM}KRYPTEX RIG CONTROL${C0}"
+    local right="${CD}$(date '+%F %T')${C0}"
+    local gap=$((W - 4 - $(vlen "$title") - $(vlen "$right"))); [ "$gap" -lt 1 ] && gap=1
+    row "$title$(printf '%*s' "$gap" "")$right"
+    row "${CW}${WORKER_NAME}${C0}${CD}@${C0}${host}  ${CD}|${C0}  $(fit "$os" 30)"
+
+    section "SYSTEM"
+    kv "CPU" "$(fit "$cpu_model" $((W - 24))) ${CD}(${nthr}T)${C0}"
+    local bw=$((W - 30)); [ "$bw" -lt 10 ] && bw=10
+    kv "CPU use" "$(bar "$cpu" "$bw") ${CB}$(printf '%3d' "$cpu")%${C0}"
+    kv "RAM" "$(bar "$mem_pct" "$bw") ${CB}$(printf '%3d' "$mem_pct")%${C0} ${CD}${mem_u}/${mem_t}M${C0}"
+    kv2 "Uptime" "$(fmt_dur "$up")" "Load" "$load"
+    kv2 "HugePg" "${hp_t:-0} ${CD}(free ${hp_f:-0})${C0}" "Temp" "$temp"
+
+    section "MINER"
+    kv "Status" "$status"
+    kv2 "Coin" "${CB}$(coin_label)${C0}" "Mode" "$mode"
+    kv "Pool" "${pconn:-$POOL}${lat:+ ${CD}(${lat} ms)${C0}}"
+    kv "Login" "${WALLET}/${WORKER_NAME}"
+    kv2 "Hashrate" "${CB}${CG}$(fmt_hr "${hr1:-0}")${C0} ${CD}1m${C0}" "15m" "$(fmt_hr "${hr15:-0}")"
+    rej_pct=0
+    [ "${acc:-0}" -gt 0 ] 2>/dev/null && rej_pct=$(awk -v a="${acc:-0}" -v r="${rej:-0}" 'BEGIN{printf "%.1f", 100*r/(a+r)}')
+    sph="-"
+    [ "${mtime:-0}" -gt 60 ] 2>/dev/null && sph=$(awk -v a="${acc:-0}" -v t="$mtime" 'BEGIN{printf "%.1f/jam", a*3600/t}')
+    kv2 "Shares" "${CG}${acc:-0}${C0} ok ${CR}${rej:-0}${C0} rej ${CD}(${rej_pct}%)${C0}" "Rate" "$sph"
+    kv2 "Uptime" "$( [ -n "${etimes:-}" ] && fmt_dur "$etimes" || echo -)" "Diff" "${diff:-0}"
+    kv "Version" "SRBMiner v${SRB_VERSION}  ${CD}$(coin_url)${C0}"
+
+    section "LOG"
+    local line
+    if [ -s "$LOG_FILE" ]; then
+        tail -n 4 "$LOG_FILE" | sed "s/${ESC}\[[0-9;]*m//g; s/^\[[0-9-]* //; s/\]//" | while IFS= read -r line; do
+            row "${CD}$(fit "$line" $((W - 4)))${C0}"
+        done
+    else
+        row "${CD}(log belum ada)${C0}"
+    fi
+
+    if [ "${1:-}" = menu ]; then
+        section "MENU"
+        row "${CY}[1]${C0} Live log    ${CY}[2]${C0} Restart    ${CY}[3]${C0} Stop     ${CY}[4]${C0} Start"
+        row "${CY}[5]${C0} Ganti koin (XTM/XEL)    ${CY}[6]${C0} Auto-refresh    ${CY}[r]${C0} Refresh"
+        row "${CY}[0]${C0} Keluar ke shell ${CD}(miner tetap jalan, watchdog aktif)${C0}"
+    fi
+    bottom
+}
+
+# ---------- aksi ----------
+start_miner() {
+    rm -f "$STOP_FLAG"
+    if is_systemd; then
+        systemctl start "$SERVICE_NAME"
+    elif ! pgrep -f "$RUN_SCRIPT" >/dev/null 2>&1; then
+        nohup setsid /bin/bash "$RUN_SCRIPT" >/dev/null 2>&1 < /dev/null &
+    fi
+}
+stop_miner() {
+    touch "$STOP_FLAG"   # watchdog tidak akan menyalakan ulang sampai Start ditekan
+    if is_systemd; then
+        systemctl stop "$SERVICE_NAME"
+    else
+        pkill -f "$RUN_SCRIPT" 2>/dev/null
+        pkill -x SRBMiner-MULTI 2>/dev/null
+    fi
+    sleep 1
+}
+restart_miner() { stop_miner; start_miner; }
+switch_coin() {
+    local target="$1" algo pool
+    case "$target" in
+        xtm|tari)  target=xtm; algo=randomx;     pool="xtm-rx-us.kryptex.network:7038" ;;
+        xel|xelis) target=xel; algo=xelishashv3; pool="xel-us.kryptex.network:7019" ;;
+        *) echo "Koin tidak dikenal: $target"; return 1 ;;
+    esac
+    sed -i -E "s|^COIN=.*|COIN=${target}|; s|^ALGO=.*|ALGO=${algo}|; s|^POOL=.*|POOL=${pool}|" "$CONFIG_FILE"
+    echo "Pindah ke ${target} (${pool}), restart miner..."
+    restart_miner
+}
+live_log() {
+    echo "${CD}Ctrl+C untuk kembali ke dashboard${C0}"
+    tail -n 40 -F "$LOG_FILE"
+}
+auto_refresh() {
+    local k
+    while true; do
+        render
+        printf '%s Auto-refresh 5 detik - tekan tombol apa saja untuk kembali %s' "$CD" "$C0"
+        read -r -s -n 1 -t 5 k < /dev/tty && break
+    done
+}
+
+menu() {
+    trap ':' INT
+    local ch
+    # pastikan miner jalan setiap dashboard dibuka (kecuali sengaja di-stop)
+    [ -x "$WATCHDOG" ] && setsid /bin/bash "$WATCHDOG" >/dev/null 2>&1 < /dev/null &
+    while true; do
+        render menu
+        printf '%s Pilih menu: %s' "$CB" "$C0"
+        read -r -n 1 ch < /dev/tty || return 0
+        echo
+        case "$ch" in
+            1) live_log ;;
+            2) restart_miner ;;
+            3) stop_miner ;;
+            4) start_miner; sleep 1 ;;
+            5) load_config; [ "$COIN" = xtm ] && switch_coin xel || switch_coin xtm; sleep 2 ;;
+            6) auto_refresh ;;
+            0|q|Q) clear 2>/dev/null; return 0 ;;
+            *) : ;;
+        esac
+    done
+}
+
+load_config
+case "${1:-}" in
+    status) render ;;
+    log)    live_log ;;
+    start)  start_miner ;;
+    stop)   stop_miner ;;
+    restart) restart_miner ;;
+    coin)   switch_coin "${2:-}" ;;
+    ""|menu)
+        if { : < /dev/tty; } 2>/dev/null; then menu; else render; fi ;;
+    *) echo "Pakai: rig [status|log|start|stop|restart|coin xtm|xel]"; exit 1 ;;
+esac
+RIG_EOF
+chmod 755 "$RIG_BIN"
+
+# --- 8. Watchdog + dashboard wajib di awal shell (bash / zsh) ---
+local root_home
+root_home="$(awk -F: '$1=="root"{print $6}' /etc/passwd 2>/dev/null)"; root_home="${root_home:-/root}"
+
+# hook.sh: dipanggil dari semua file startup shell; guard per-shell supaya tidak dobel
+cat > "$APP_DIR/hook.sh" <<'HOOK_EOF'
+# kryptex-rig: tampilkan dashboard di awal setiap shell interaktif
+case $- in *i*)
+    if [ -z "${__RIG_DASH_DONE:-}" ] && [ "$(id -u)" = 0 ] && [ -t 0 ] && [ -t 1 ] && [ -x /usr/local/bin/rig ]; then
+        __RIG_DASH_DONE=1
+        /usr/local/bin/rig
+    fi ;;
+esac
+HOOK_EOF
+
+cat > "$APP_DIR/watchdog.sh" <<'WD_EOF'
+#!/bin/bash
+# Watchdog: jaga miner tetap jalan + pastikan dashboard terpasang di startup shell.
+#   watchdog.sh               cek sekali
+#   watchdog.sh --hooks-only  hanya pasang ulang hook shell
+APP=/opt/kryptex-miner
+LOG="$APP/miner.log"
+STATE="$APP/.wd_fail"
+SERVICE=kryptex-miner
+wlog() { echo "[$(date '+%F %T')] [watchdog] $*" >> "$LOG"; }
+
+ensure_hooks() {
+    local home zsh_ok=0 f
+    home="$(awk -F: '$1=="root"{print $6}' /etc/passwd 2>/dev/null)"; home="${home:-/root}"
+    { command -v zsh >/dev/null 2>&1 || awk -F: '$1=="root"{print $7}' /etc/passwd | grep -q zsh; } && zsh_ok=1
+    local targets=("$home/.bashrc" "$home/.profile")
+    [ -f "$home/.bash_profile" ] && targets+=("$home/.bash_profile")
+    [ -f "$home/.bash_login" ] && targets+=("$home/.bash_login")
+    [ -f /etc/bash.bashrc ] && targets+=(/etc/bash.bashrc)
+    [ -f /etc/bashrc ] && targets+=(/etc/bashrc)
+    if [ "$zsh_ok" -eq 1 ]; then
+        targets+=("$home/.zshrc")
+        if [ -d /etc/zsh ]; then targets+=(/etc/zsh/zshrc); else targets+=(/etc/zshrc); fi
+    fi
+    for f in "${targets[@]}"; do
+        [ -f "$f" ] || touch "$f" 2>/dev/null || continue
+        grep -q '/opt/kryptex-miner/hook.sh' "$f" 2>/dev/null && continue
+        printf '\n# >>> kryptex-rig dashboard >>>\n[ -f /opt/kryptex-miner/hook.sh ] && . /opt/kryptex-miner/hook.sh\n# <<< kryptex-rig dashboard <<<\n' >> "$f"
+    done
+    if [ -d /etc/profile.d ] && [ ! -f /etc/profile.d/kryptex-rig.sh ]; then
+        echo '[ -f /opt/kryptex-miner/hook.sh ] && . /opt/kryptex-miner/hook.sh' > /etc/profile.d/kryptex-rig.sh
+    fi
+}
+
+ensure_hooks
+[ "${1:-}" = "--hooks-only" ] && exit 0
+
+if command -v flock >/dev/null 2>&1; then
+    exec 8>"$APP/.watchdog.lock"
+    flock -n 8 || exit 0
+fi
+
+[ -f "$APP/.stopped" ] && exit 0      # sengaja di-stop dari dashboard
+
+API_PORT=21550
+[ -f "$APP/config.env" ] && API_PORT="$(grep -m1 '^API_PORT=' "$APP/config.env" | cut -d= -f2)"
+API_PORT="${API_PORT:-21550}"
+
+use_systemd() { [ -d /run/systemd/system ] && [ -f "/etc/systemd/system/${SERVICE}.service" ]; }
+start_all() {
+    if use_systemd; then
+        systemctl start "$SERVICE"
+    else
+        # perintah tunggal + 8>&- : tidak ada subshell perantara yang ikut memegang lock watchdog
+        if ! pgrep -f "$APP/run\.sh" >/dev/null 2>&1; then
+            nohup setsid /bin/bash "$APP/run.sh" >/dev/null 2>&1 < /dev/null 8>&- &
+        fi
+        if ! pgrep -f "$APP/wd-loop\.sh" >/dev/null 2>&1; then
+            nohup setsid /bin/bash "$APP/wd-loop.sh" >/dev/null 2>&1 < /dev/null 8>&- &
+        fi
+    fi
+}
+restart_miner() {
+    if use_systemd; then
+        systemctl restart "$SERVICE"
+    else
+        pkill -f "$APP/run\.sh" 2>/dev/null
+        pkill -x SRBMiner-MULTI 2>/dev/null
+        sleep 2
+        start_all
+    fi
+}
+
+# 1. supervisor mati -> nyalakan
+if use_systemd; then
+    if ! systemctl is-active --quiet "$SERVICE"; then
+        wlog "service tidak aktif -> start"
+        start_all; exit 0
+    fi
+else
+    if ! pgrep -f "$APP/run\.sh" >/dev/null 2>&1; then
+        wlog "miner tidak berjalan -> start"
+        start_all; exit 0
+    fi
+    pgrep -f "$APP/wd-loop\.sh" >/dev/null 2>&1 || start_all
+fi
+
+# 2. miner hidup tapi macet (API mati / hashrate 0 selama 3 cek berturut-turut setelah 5 menit)
+pid="$(pgrep -x SRBMiner-MULTI 2>/dev/null | head -n1)"
+[ -n "$pid" ] || exit 0                 # sedang unduh / jeda restart
+up="$(ps -o etimes= -p "$pid" 2>/dev/null | tr -d ' ')"
+[ "${up:-0}" -lt 300 ] && { rm -f "$STATE"; exit 0; }
+
+json=""
+if command -v curl >/dev/null 2>&1; then
+    json="$(curl -s -m 5 "http://127.0.0.1:${API_PORT}" 2>/dev/null)"
+elif command -v wget >/dev/null 2>&1; then
+    json="$(wget -qO- -T 5 "http://127.0.0.1:${API_PORT}" 2>/dev/null)"
+fi
+hr="$(printf '%s\n' "$json" | grep -m1 '"1min": ' | sed 's/^[^:]*: *//; s/[",]//g')"
+if [ -n "$json" ] && awk -v h="${hr:-0}" 'BEGIN{exit !(h>0)}'; then
+    rm -f "$STATE"
+    exit 0
+fi
+fails=$(( $(cat "$STATE" 2>/dev/null || echo 0) + 1 ))
+echo "$fails" > "$STATE"
+wlog "miner tidak menghasilkan hashrate / API tidak merespons (${fails}/3)"
+if [ "$fails" -ge 3 ]; then
+    rm -f "$STATE"
+    wlog "restart miner"
+    restart_miner
+fi
+WD_EOF
+chmod 755 "$APP_DIR/watchdog.sh"
+
+# loop watchdog untuk mode tanpa systemd (tidak bergantung cron)
+cat > "$APP_DIR/wd-loop.sh" <<'WDL_EOF'
+#!/bin/bash
+while true; do
+    sleep 60
+    /bin/bash /opt/kryptex-miner/watchdog.sh >/dev/null 2>&1
+done
+WDL_EOF
+chmod 755 "$APP_DIR/wd-loop.sh"
+
+# hapus hook versi lama (blok multi-baris) lalu pasang hook baru
+local hf
+for hf in "$root_home/.bashrc" "$root_home/.zshrc" "$root_home/.bash_profile" "$root_home/.profile" \
+          /etc/bash.bashrc /etc/bashrc /etc/zsh/zshrc /etc/zshrc; do
+    [ -f "$hf" ] && sed -i '/# >>> kryptex-rig dashboard >>>/,/# <<< kryptex-rig dashboard <<</d' "$hf"
+done
+rm -f /etc/profile.d/kryptex-rig.sh
+log "Memasang dashboard wajib di startup shell (bash/zsh)..."
+/bin/bash "$APP_DIR/watchdog.sh" --hooks-only
+
+# --- 9. Config + jalankan (systemd jika aktif, kalau tidak pakai loop background) ---
+cat > "$CONFIG_FILE" <<CONFIG_EOF
+HOME=${root_home}
+COIN=${COIN}
+ALGO=${ALGO}
+WALLET=${WALLET}
+WORKER_NAME=${WORKER_NAME}
+POOL=${POOL}
+SRB_VERSION=${SRB_VERSION}
+THREADS=${THREADS}
+API_PORT=${API_PORT}
+CONFIG_EOF
+
+cat > "$RUN_SCRIPT" <<'RUN_EOF'
+#!/bin/bash
+# Mode tanpa systemd: jalankan miner terus-menerus, restart otomatis kalau mati.
+ulimit -l unlimited 2>/dev/null
+while true; do
+    /bin/bash /opt/kryptex-miner/miner.sh >> /opt/kryptex-miner/miner.log 2>&1
+    echo "[$(date '+%F %T')] >> miner keluar (exit=$?), restart 10 detik lagi" >> /opt/kryptex-miner/miner.log
+    sleep 10
+done
+RUN_EOF
+chmod 755 "$RUN_SCRIPT"
+: > "$LOG_FILE"
+rm -f "$APP_DIR/.stopped" "$APP_DIR/.wd_fail"
+
+local MODE
+if [ "$HAS_SYSTEMD" -eq 1 ]; then
+    MODE="systemd"
+    log "systemd aktif -> memasang service ${SERVICE_NAME}..."
+    cat > "$SERVICE_FILE" <<SERVICE_EOF
+[Unit]
+Description=Kryptex CPU miner (SRBMiner-MULTI)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+EnvironmentFile=${CONFIG_FILE}
+ExecStart=/bin/bash ${MINER_SCRIPT}
+StandardOutput=append:${LOG_FILE}
+StandardError=append:${LOG_FILE}
+Restart=always
+RestartSec=10
+LimitMEMLOCK=infinity
+KillMode=control-group
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target
+SERVICE_EOF
+    cat > "/etc/systemd/system/kryptex-watchdog.service" <<WDS_EOF
+[Unit]
+Description=Kryptex miner watchdog
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash ${APP_DIR}/watchdog.sh
+WDS_EOF
+    cat > "/etc/systemd/system/kryptex-watchdog.timer" <<WDT_EOF
+[Unit]
+Description=Kryptex miner watchdog (tiap 1 menit)
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1min
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target
+WDT_EOF
+    systemctl daemon-reload
+    systemctl enable "$SERVICE_NAME" >/dev/null 2>&1
+    systemctl restart "$SERVICE_NAME"
+    systemctl enable --now kryptex-watchdog.timer >/dev/null 2>&1
+    log "Watchdog systemd timer aktif (cek tiap 1 menit)."
+else
+    MODE="background (tanpa systemd)"
+    log "systemd tidak aktif -> jalan di background via $RUN_SCRIPT"
+    rm -f "$SERVICE_FILE" /etc/systemd/system/kryptex-watchdog.service /etc/systemd/system/kryptex-watchdog.timer
+    nohup setsid /bin/bash "$RUN_SCRIPT" >/dev/null 2>&1 < /dev/null &
+    nohup setsid /bin/bash "$APP_DIR/wd-loop.sh" >/dev/null 2>&1 < /dev/null &
+    log "Watchdog loop aktif (cek tiap 1 menit)."
+    if command -v crontab >/dev/null 2>&1; then
+        { crontab -l 2>/dev/null | grep -v "$APP_DIR/"; \
+          echo "@reboot /bin/bash $APP_DIR/watchdog.sh >/dev/null 2>&1"; \
+          echo "* * * * * /bin/bash $APP_DIR/watchdog.sh >/dev/null 2>&1"; } | crontab - 2>/dev/null \
+            && log "Cron watchdog (@reboot + tiap menit) ditambahkan." \
+            || log "Peringatan: crontab gagal; miner akan dinyalakan ulang saat shell dibuka."
+    else
+        log "Info: cron tidak ada; setelah reboot miner otomatis start saat shell/dashboard dibuka."
+    fi
+fi
+
+# --- 10. Ringkasan ---
+local k r
+echo
+echo "================ RINGKASAN ================"
+echo "Proses dihentikan: ${#KILLED[@]}"
+if [ "${#KILLED[@]}" -gt 0 ]; then for k in "${KILLED[@]}"; do echo "  - $k"; done; fi
+echo "Dihapus/dibersihkan: ${#REMOVED[@]}"
+if [ "${#REMOVED[@]}" -gt 0 ]; then for r in "${REMOVED[@]}"; do echo "  - $r"; done; fi
+echo "-------------------------------------------"
+echo "Koin    : ${COIN} (${ALGO})"
+echo "Login   : ${WALLET}/${WORKER_NAME}"
+echo "Pool    : ${POOL}"
+echo "SRBMiner: v${SRB_VERSION}"
+echo "Mode    : ${MODE}"
+echo "Watchdog: cek tiap 1 menit, miner mati/macet -> dinyalakan ulang"
+echo "Dashboard: wajib muncul setiap shell dibuka (atau ketik 'rig')"
+echo "==========================================="
+sleep 3
+
+# Buka dashboard langsung
+if { : < /dev/tty; } 2>/dev/null; then
+    "$RIG_BIN" < /dev/tty > /dev/tty 2>&1
+else
+    "$RIG_BIN" status
+fi
+}
+
+main "$@"
